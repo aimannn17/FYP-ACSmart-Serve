@@ -1,0 +1,919 @@
+rules_version = '2';
+
+// =====================================================================
+// AC SMART SERVE – Firestore security rules
+//
+// These rules run on Google's servers, so they protect the data even if
+// someone changes the app or writes their own program. The apps check
+// the same things, but the rules are the real lock.
+//
+// Roles come from users/{uid}.role:
+//   customer   – books services, controls their own ACs, rates jobs
+//   technician – works on jobs assigned to them, ONLY after an admin
+//                approves them (technicians/{uid}.approvalStatus)
+//   admin      – can read and change everything
+//   device     – (future) a real AC controller such as an ESP32,
+//                linked to ONE airConditioners document
+//
+// Paste this whole file into Firebase console -> Firestore Database ->
+// Rules, then press Publish.
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ----------------------------- helpers -----------------------------
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+
+    function profilePath() { return /databases/$(database)/documents/users/$(me()); }
+    // Users without a role field are treated as customers (same as the
+    // app). No profile (or signed out) = no role.
+    // (Written with one get() and few steps: Google allows at most 1000
+    // steps for one whole write, and completing a job writes 6 documents.)
+    function role() { return signedIn() ? roleOf(get(profilePath())) : ''; }
+    function roleOf(p) { return p == null ? '' : p.data.get('role', 'customer'); }
+
+    function isAdmin() { return role() == 'admin'; }
+    function isCustomer() { return role() == 'customer'; }
+
+    function techPath() { return /databases/$(database)/documents/technicians/$(me()); }
+    // Technicians made before approval existed have no approvalStatus,
+    // so a missing value counts as approved.
+    function isApprovedTech() { return role() == 'technician' && approved(get(techPath())); }
+    function approved(t) { return t != null && t.data.get('approvalStatus', 'approved') == 'approved'; }
+
+    // Which fields does this update change?
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function onlyChanges(keys) { return changed().hasOnly(keys); }
+
+    // The request history (timeline) may grow but never be wiped.
+    function timelineKept() {
+      return request.resource.data.get('timeline', []).size() >= resource.data.get('timeline', []).size();
+    }
+
+    // A full service address (users.addressDetails and
+    // serviceRequests.locationDetails): house no., street, postcode
+    // (5 numbers), city and state are required; area and the map pin
+    // are optional.
+    function validAddress(a) {
+      return a is map
+        && a.keys().hasOnly(['unit', 'street', 'area', 'postcode', 'city', 'state', 'pin'])
+        && a.get('unit', '') is string && a.get('unit', '').size() > 0 && a.get('unit', '').size() <= 100
+        && a.get('street', '') is string && a.get('street', '').size() > 0 && a.get('street', '').size() <= 100
+        && a.get('area', '') is string && a.get('area', '').size() <= 100
+        && a.get('postcode', '') is string && a.get('postcode', '').matches('[0-9]{5}')
+        && a.get('city', '') is string && a.get('city', '').size() > 0 && a.get('city', '').size() <= 100
+        && a.get('state', '') is string && a.get('state', '').size() > 0 && a.get('state', '').size() <= 40
+        && (a.get('pin', null) == null || a.get('pin', null) is latlng);
+    }
+    // Old profiles and requests have no address map: that is still fine.
+    function addressOk(data, field) {
+      return !(field in data) || validAddress(data[field]);
+    }
+
+    // ----------------------- AC Care plan helpers ----------------------
+    // settings/plans holds the prices and benefits (admin edits them).
+    // subscriptions/{uid} is the customer's plan. A plan only gives
+    // benefits while it is Active AND its paid month has not ended
+    // (expiresAt), checked with the SERVER clock (request.time).
+
+    function plansSettings() { return get(/databases/$(database)/documents/settings/plans).data; }
+    function subPath(uid) { return /databases/$(database)/documents/subscriptions/$(uid); }
+    function subActive(sub) {
+      return sub != null
+        && sub.data.get('status', '') == 'Active'
+        && sub.data.get('expiresAt', null) is timestamp
+        && sub.data.expiresAt > request.time
+        && sub.data.get('yearKey', '') is string
+        && sub.data.get('yearKey', '') != '';
+    }
+    // The plan id whose benefits apply right now ('' = none).
+    function benefitPlan(sub, settings) {
+      return subActive(sub) && sub.data.get('planId', '') in settings.plans ? sub.data.planId : '';
+    }
+
+    // The subscription year that counts right now. It moves to the next
+    // year at the anniversary (yearEnd), also in the middle of a paid
+    // month. Old plan documents without yearEnd / nextYearKey keep yearKey.
+    function yearKeyNow(sub) {
+      return sub.get('nextYearKey', '') == '' || !(sub.get('yearEnd', null) is timestamp) || request.time < sub.yearEnd
+        ? sub.yearKey : sub.nextYearKey;
+    }
+
+    // Free services of one AC unit already used in the subscription year
+    // yearKey (allowance = {acId: {yearKey, used}}).
+    function usedIn(sub, acId, yearKey) {
+      return sub.get('allowance', {}).get(acId, {}).get('yearKey', '') == yearKey
+        ? sub.get('allowance', {}).get(acId, {}).get('used', 0) : 0;
+    }
+
+    // NOTE on writing these rules: Google allows 1000 steps for one whole
+    // write (completing a job writes 6 documents in one go). A function
+    // with no arguments (such as plansSettings()) is worked out again
+    // EVERY time it is called, while a function argument is worked out
+    // once. So the rules below read a document once and pass it on, and
+    // check a value once against the server's data and then use the
+    // saved (already checked) field instead.
+
+    // Reasons a technician can give for an unfinished visit (the same
+    // list as incompleteReasons in the app).
+    function holdReasons() {
+      return ['Spare parts unavailable', 'Additional parts required', 'Further diagnosis required',
+              'Equipment or technical issue', 'Customer unavailable', 'Other'];
+    }
+    function partsReasons() { return ['Spare parts unavailable', 'Additional parts required']; }
+    function textOk(v, max) { return v is string && v.size() <= max; }
+
+    // ------------------------------ users ------------------------------
+
+    match /users/{userId} {
+      // Which due date was already announced for each AC unit
+      // (maintenanceReminders = {acId: 'yyyy-mm-dd'}): at most 20 units,
+      // and every value must be a date text.
+      function remindersOk(data) {
+        return !('maintenanceReminders' in data)
+          || (data.maintenanceReminders is map
+              && data.maintenanceReminders.size() <= 20
+              && data.maintenanceReminders.values().join(',')
+                   .matches('([0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(,[0-9]{4}-[0-9]{1,2}-[0-9]{1,2})*)?'));
+      }
+
+      // You can read your own profile; the admin can read everyone.
+      allow read: if signedIn() && (me() == userId || isAdmin());
+
+      // Sign-up: only customer or technician. Nobody can make themselves admin.
+      allow create: if signedIn() && me() == userId
+        && request.resource.data.get('role', 'customer') in ['customer', 'technician']
+        && addressOk(request.resource.data, 'addressDetails')
+        && remindersOk(request.resource.data);
+
+      // Edit your own profile, but never your role. (The app also saves
+      // here which reminders were already shown: lastMaintenanceReminder,
+      // lastPlanReminder and maintenanceReminders.)
+      allow update: if signedIn() && me() == userId
+        && request.resource.data.get('role', 'customer') == resource.data.get('role', 'customer')
+        && addressOk(request.resource.data, 'addressDetails')
+        && (!changed().hasAny(['maintenanceReminders']) || remindersOk(request.resource.data));
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // --------------------------- technicians ---------------------------
+
+    match /technicians/{techId} {
+      allow read: if signedIn() && (me() == techId || isAdmin());
+
+      // A new technician can only create THEIR OWN card, and it must
+      // start as 'pending'.
+      allow create: if signedIn() && me() == techId
+        && request.resource.data.get('userId', '') == techId
+        && request.resource.data.get('approvalStatus', '') == 'pending';
+
+      allow update: if signedIn() && me() == techId && (
+        // normal profile edits (availability, skills, areas, phone...)
+        // may never touch the approval fields
+        !changed().hasAny(['approvalStatus', 'approvalReason', 'reviewedAt', 'reviewedBy', 'userId'])
+        // a REJECTED technician may apply again (back to pending)
+        || (resource.data.get('approvalStatus', 'approved') == 'rejected'
+            && request.resource.data.approvalStatus == 'pending'
+            && onlyChanges(['approvalStatus', 'appliedAt']))
+      );
+
+      // Approve / reject / edit / delete.
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ----------------------- request number counter --------------------
+    // counters/serviceRequests = { next: 1043 }
+    // Each new request takes "next" and adds 1 in the same transaction.
+
+    match /counters/serviceRequests {
+      allow read: if signedIn();
+      allow create: if (isCustomer() || isAdmin())
+        && request.resource.data.keys().hasOnly(['next'])
+        && request.resource.data.next == 1002;
+      allow update: if (isCustomer() || isAdmin())
+        && request.resource.data.keys().hasOnly(['next'])
+        && request.resource.data.next == resource.data.next + 1;
+    }
+
+    // ------------------------- service requests ------------------------
+
+    match /serviceRequests/{reqId} {
+      function isOwner() { return signedIn() && resource.data.get('customerId', '') == me(); }
+      function isAssignedTech() { return isApprovedTech() && resource.data.get('technicianId', '') == me(); }
+      function wasStatus(list) { return resource.data.get('status', 'Pending') in list; }
+      function newData() { return request.resource.data; }
+
+      allow read: if isAdmin() || isOwner() || isAssignedTech();
+
+      // Customer books a service.
+      allow create: if isCustomer()
+        && newData().customerId == me()
+        && newData().requestId == reqId
+        && newData().status == 'Pending'
+        && newData().get('technicianId', null) == null
+        // friendly number must come from the counter in the SAME transaction
+        && newData().requestNo is int
+        && newData().requestCode == 'SR-' + string(newData().requestNo)
+        && getAfter(/databases/$(database)/documents/counters/serviceRequests).data.next == newData().requestNo + 1
+        // preferred time must be in the future (and not years away)
+        && newData().preferredAt is timestamp
+        && newData().preferredAt > request.time
+        && newData().preferredAt < request.time + duration.value(200, 'd')
+        // the service address (old app versions only send the text)
+        && addressOk(newData(), 'locationDetails')
+        // only the technician / payment server / admin set these later
+        && !newData().keys().hasAny(['paymentStatus', 'quotationTotalSen', 'reportId', 'paymentId', 'paidAt',
+                                     'returnVisitAt', 'lastVisitId', 'completedAt'])
+        && newData().get('visitCount', 1) == 1
+        // AC Care plan saved with the booking: must be the plan the
+        // customer really has right now (the admin sorts by it)
+        && (!('subscriberPlan' in newData()) || subscriberPlanOk())
+        && (!('preferredTechnicianId' in newData()) || textOk(newData().preferredTechnicianId, 128))
+        // free workmanship re-service of an earlier job: only inside its
+        // re-service period, for the same AC unit
+        && (!('reServiceOf' in newData()) || reServiceOk());
+
+      function subscriberPlanOk() {
+        let sp = newData().subscriberPlan;
+        let sub = get(subPath(me()));
+        return sp is map
+          && sp.keys().hasOnly(['planId', 'planName'])
+          && subActive(sub)
+          && sp.planId == sub.data.get('planId', '')
+          && textOk(sp.planName, 60);
+      }
+
+      function reServiceOk() {
+        let q = get(/databases/$(database)/documents/quotations/$(newData().reServiceOf));
+        return newData().reServiceOf is string
+          && q != null
+          && q.data.customerId == me()
+          && q.data.get('reServiceDays', 0) > 0
+          && q.data.createdAt + duration.value(q.data.reServiceDays, 'd') > request.time
+          && newData().get('airConditionerId', '') == q.data.get('acId', '')
+          && newData().get('reServiceOfCode', '') == q.data.get('requestCode', '');
+      }
+
+      // Customer cancels, only before the technician starts work.
+      allow update: if isOwner()
+        && wasStatus(['Pending', 'Assigned', 'Approved'])
+        && newData().status == 'Cancelled'
+        && newData().cancelledBy == me()
+        && timelineKept()
+        && onlyChanges(['status', 'cancelledAt', 'cancelledBy', 'cancelledByRole', 'cancelReason', 'updatedAt', 'timeline']);
+
+      // Customer changes the service address, only before the work starts.
+      allow update: if isOwner()
+        && wasStatus(['Pending', 'Assigned', 'Approved'])
+        && newData().location is string && newData().location.size() > 0 && newData().location.size() <= 500
+        && validAddress(newData().locationDetails)
+        && timelineKept()
+        && onlyChanges(['location', 'locationDetails', 'updatedAt', 'timeline']);
+
+      // The assigned (and approved) technician. What is allowed depends
+      // on the status before and after the change.
+      allow update: if isAssignedTech() && timelineKept() && techChangeOk();
+
+      function techChangeOk() {
+        return statusChangeOk(resource.data.status, newData().status);
+      }
+      function statusChangeOk(was, to) {
+        return to == 'Completed' ? (was == 'In Progress' && completeOk())
+          : to == 'On Hold' ? (was == 'In Progress' ? holdOk() : (was == 'On Hold' && expectedReturnOk()))
+          : to == 'In Progress' && was == 'On Hold' ? resumeOk()
+          : to == 'In Progress' && was in ['Assigned', 'Approved'] ? startOk()
+          : to == 'Pending' && was in ['Assigned', 'Approved'] ? rejectOk()
+          : to == was && sameStatusOk(was);
+      }
+
+      // changes that keep the status
+      function sameStatusOk(was) {
+        return
+          // accept the job
+          (was in ['Assigned', 'Approved', 'In Progress', 'On Hold']
+            && newData().technicianResponse == 'Accepted'
+            && onlyChanges(['technicianResponse', 'acceptedAt', 'updatedAt', 'timeline']))
+          // report a delay: reason + a new arrival time in the future
+          || (was in ['Assigned', 'Approved']
+            && newData().delayReason is string && newData().delayReason.size() > 0
+            && newData().delayedUntil is timestamp && newData().delayedUntil > request.time
+            && onlyChanges(['delayReason', 'delayedUntil', 'delayedAt', 'delayCount', 'updatedAt', 'timeline']))
+          // confirm the appointment time
+          || (was in ['Assigned', 'Approved', 'In Progress']
+            && newData().confirmedAt is timestamp
+            && newData().confirmedBy == me()
+            && onlyChanges(['confirmedAt', 'confirmedBy', 'confirmedByRole', 'scheduleStatus', 'date', 'time',
+                            'delayedUntil', 'delayReason', 'updatedAt', 'timeline']))
+          // "On The Way"
+          || (was in ['Assigned', 'Approved']
+            && onlyChanges(['workStage', 'technicianResponse', 'updatedAt', 'timeline']));
+      }
+
+      // reject: back to Pending with no technician, reason required
+      function rejectOk() {
+        return newData().technicianId == null
+          && newData().technicianName == null
+          && newData().lastRejection.reason is string
+          && newData().lastRejection.reason.size() > 0
+          && onlyChanges(['status', 'technicianId', 'technicianName', 'technicianResponse', 'workStage',
+                          'lastRejection', 'rejectedTechnicianIds', 'updatedAt', 'timeline']);
+      }
+
+      // start the work
+      function startOk() {
+        return onlyChanges(['status', 'startedAt', 'technicianResponse', 'delayedUntil', 'workStage', 'updatedAt', 'timeline']);
+      }
+
+      // SERVICE INCOMPLETE: In Progress -> On Hold, together with the
+      // visit record. No quotation, no payment, no free service used.
+      function holdOk() { return holdDataOk(newData()); }
+      function holdDataOk(d) {
+        return d.holdReason in holdReasons()
+          && textOk(d.holdDetails, 1000)
+          && (d.holdReason != 'Other' || d.holdDetails.size() > 0)
+          && textOk(d.workProgress, 1000) && d.workProgress.size() > 0
+          && d.missingParts is list && d.missingParts.size() <= 10
+          && (!(d.holdReason in partsReasons()) || d.missingParts.size() > 0)
+          && (d.expectedReturnAt == null || (d.expectedReturnAt is timestamp && d.expectedReturnAt > request.time))
+          && d.returnVisitAt == null
+          && d.lastVisitId is string
+          // the visit record of THIS visit is created in this same write
+          // (an old visit id cannot be used again)
+          && !exists(/databases/$(database)/documents/serviceRequests/$(reqId)/visits/$(d.lastVisitId))
+          && getAfter(/databases/$(database)/documents/serviceRequests/$(reqId)/visits/$(d.lastVisitId)).data.outcome == 'Incomplete'
+          && onlyChanges(['status', 'holdReason', 'holdDetails', 'workProgress', 'missingParts', 'expectedReturnAt',
+                          'returnVisitAt', 'heldAt', 'lastVisitId', 'workStage', 'updatedAt', 'timeline']);
+      }
+
+      // change the expected return date of an On Hold job
+      function expectedReturnOk() {
+        return newData().expectedReturnAt is timestamp && newData().expectedReturnAt > request.time
+          && onlyChanges(['expectedReturnAt', 'updatedAt', 'timeline']);
+      }
+
+      // RESUME the SAME request: On Hold -> In Progress, next visit
+      function resumeOk() {
+        return newData().technicianResponse == 'Accepted'
+          && newData().visitCount == resource.data.get('visitCount', 1) + 1
+          && onlyChanges(['status', 'technicianResponse', 'visitCount', 'resumedAt', 'workStage', 'updatedAt', 'timeline']);
+      }
+
+      // SERVICE COMPLETED – only from In Progress, and only together with
+      // the service report and the final quotation in, and the final quotation's total decides the
+      // payment status. (The quotation rules check the quotation.)
+      function completeOk() {
+        return newData().reportId is string
+          && getAfter(/databases/$(database)/documents/serviceReports/$(newData().reportId)).data.requestId == reqId
+          && newData().quotationTotalSen is int
+          && getAfter(/databases/$(database)/documents/quotations/$(reqId)).data.totalSen == newData().quotationTotalSen
+          && newData().paymentStatus == (newData().quotationTotalSen > 0 ? 'Pending Payment' : 'No Payment Needed')
+          && onlyChanges(['status', 'completedAt', 'startedAt', 'technicianResponse', 'workStage', 'reportId',
+                          'paymentStatus', 'quotationTotalSen', 'updatedAt', 'timeline']);
+      }
+
+      allow create, update, delete: if isAdmin();
+
+      // ---------------- job chat (customer <-> technician) ----------------
+      // Read: the customer, the assigned technician, the admin.
+      // Write: same people, as themselves, only while the job is going on.
+      match /messages/{msgId} {
+        function job() { return get(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+        function inChat() {
+          return isAdmin()
+            || (signedIn() && job().get('customerId', '') == me())
+            || (isApprovedTech() && job().get('technicianId', '') == me());
+        }
+        function msg() { return request.resource.data; }
+
+        allow read: if inChat();
+        allow create: if inChat()
+          && job().get('status', 'Pending') in ['Assigned', 'Approved', 'In Progress', 'On Hold']
+          && msg().keys().hasOnly(['senderId', 'senderName', 'senderRole', 'text', 'createdAt'])
+          && msg().senderId == me()
+          && msg().senderRole == role()
+          && msg().senderName is string && msg().senderName.size() <= 100
+          && msg().text is string && msg().text.size() > 0 && msg().text.size() <= 1000
+          && msg().createdAt == request.time;
+        allow update, delete: if isAdmin();
+      }
+
+      // ------------- Before / After Service photos of the job -------------
+      // serviceRequests/{reqId}/reportPhotos/before and .../after
+      // Read: the customer, the assigned technician, the admin.
+      // Write: only the assigned (approved) technician, as themselves,
+      // only while the job is In Progress. After "Completed" nobody but
+      // the admin can change them.
+      match /reportPhotos/{kind} {
+        function job() { return get(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+        function photo() { return request.resource.data; }
+
+        allow read: if isAdmin()
+          || (signedIn() && job().get('customerId', '') == me())
+          || (isApprovedTech() && job().get('technicianId', '') == me());
+
+        allow create, update: if isApprovedTech()
+          && kind in ['before', 'after']
+          && job().get('technicianId', '') == me()
+          && job().get('status', 'Pending') == 'In Progress'
+          && photo().keys().hasOnly(['kind', 'requestId', 'requestCode', 'customerId', 'technicianId', 'technicianName',
+                                     'imageBase64', 'contentType', 'sizeBytes', 'width', 'height', 'uploadedAt'])
+          && photo().kind == kind
+          && photo().requestId == reqId
+          && photo().customerId == job().get('customerId', '')
+          && photo().technicianId == me()
+          && photo().technicianName is string && photo().technicianName.size() <= 100
+          && photo().requestCode is string && photo().requestCode.size() <= 40
+          && photo().contentType == 'image/jpeg'
+          // about 600 KB of JPEG as base64 text (a document holds 1 MB)
+          && photo().imageBase64 is string
+          && photo().imageBase64.size() >= 100 && photo().imageBase64.size() <= 820000
+          && photo().sizeBytes is int && photo().sizeBytes > 0 && photo().sizeBytes <= 614400
+          && photo().width is int && photo().height is int
+          && photo().uploadedAt == request.time;
+
+        allow delete: if isAdmin();
+      }
+
+      // ------------- visits: one per unfinished visit ----------------------
+      // serviceRequests/{reqId}/visits/{visitId}, outcome 'Incomplete',
+      // written together with In Progress -> On Hold. (The final visit is
+      // the service report.) visitNo is the request's visitCount.
+      match /visits/{visitId} {
+        function job() { return get(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+        function jobAfter() { return getAfter(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+
+        allow read: if isAdmin()
+          || (signedIn() && job().get('customerId', '') == me())
+          || (isApprovedTech() && job().get('technicianId', '') == me());
+
+        // only in the same write that moves the job out of In Progress
+        // (which only its assigned, approved technician can do)
+        allow create: if signedIn() && newVisitOk();
+
+        function newVisitOk() { return visitFor(job(), jobAfter(), request.resource.data); }
+        function visitFor(j, ja, v) {
+          return j.get('technicianId', '') == me()
+            && j.get('status', '') == 'In Progress'
+            && ja.get('lastVisitId', '') == visitId
+            && v.outcome == 'Incomplete' && ja.status == 'On Hold'
+            && v.keys().hasOnly(['visitNo', 'outcome', 'reason', 'details', 'progress', 'nextVisitNotes', 'workDone',
+                                 'missingParts', 'expectedReturnAt', 'technicianId', 'technicianName', 'startedAt',
+                                 'photoCount', 'createdAt'])
+            && v.visitNo == j.get('visitCount', 1)
+            && v.technicianId == me()
+            && v.details.size() <= 1000 && v.progress.size() <= 1000
+            && v.nextVisitNotes.size() <= 1000 && v.workDone.size() <= 2000
+            && v.missingParts.size() <= 10
+            && v.photoCount is int && v.photoCount >= 0 && v.photoCount <= 2
+            && v.createdAt == request.time;
+        }
+
+        allow update, delete: if isAdmin();
+      }
+
+      // ------------- supporting photos of an unfinished visit --------------
+      // serviceRequests/{reqId}/visitPhotos/{visitId}_1 and _2, saved in
+      // the same write as the 'Incomplete' visit. Same JPEG limits as the
+      // Before / After photos.
+      match /visitPhotos/{photoId} {
+        function job() { return get(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+        function jobAfter() { return getAfter(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+        allow read: if isAdmin()
+          || (signedIn() && job().get('customerId', '') == me())
+          || (isApprovedTech() && job().get('technicianId', '') == me());
+
+        // only in the same write that puts the job On Hold
+        allow create: if signedIn() && newVisitPhotoOk();
+
+        function newVisitPhotoOk() { return visitPhotoFor(job(), jobAfter(), request.resource.data); }
+        function visitPhotoFor(j, ja, p) {
+          return j.get('technicianId', '') == me()
+            && j.get('status', '') == 'In Progress'
+            && ja.status == 'On Hold'
+            && p.visitId == ja.lastVisitId
+            && photoId in [p.visitId + '_1', p.visitId + '_2']
+            && p.keys().hasOnly(['kind', 'visitId', 'requestId', 'requestCode', 'customerId', 'technicianId', 'technicianName',
+                                 'imageBase64', 'contentType', 'sizeBytes', 'width', 'height', 'uploadedAt'])
+            && p.kind == 'visit'
+            && p.requestId == reqId
+            && p.customerId == j.get('customerId', '')
+            && p.technicianId == me()
+            && p.contentType == 'image/jpeg'
+            && p.imageBase64 is string
+            && p.imageBase64.size() >= 100 && p.imageBase64.size() <= 820000
+            && p.sizeBytes is int && p.sizeBytes > 0 && p.sizeBytes <= 614400
+            && p.width is int && p.height is int
+            && p.uploadedAt == request.time;
+        }
+
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // ------------------------ final quotations -------------------------
+    // quotations/{requestId}: ONE per job (the id is the request id),
+    // written by the assigned technician in the same write that completes
+    // the job. These rules repeat the app's calculation (QuoteCalculator)
+    // from settings/plans and the customer's subscription, so a changed
+    // app cannot give a bigger discount, a free service that was already
+    // used, or a wrong total. After that only the payment server (Cloud
+    // Function) or the admin can change it (status Paid / Failed).
+
+    match /quotations/{reqId} {
+      function jobPath() { return /databases/$(database)/documents/serviceRequests/$(reqId); }
+
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.get('customerId', '') == me())
+        || (isApprovedTech() && resource.data.get('technicianId', '') == me());
+
+      // spare parts, up to 8: the total is worked out from qty x unit price,
+      // the same line amounts the customer sees (the stored amountSen is
+      // not used for the money)
+      function pa(ps, i) { return ps.size() > i ? ps[i].qty * ps[i].unitSen : 0; }
+      function amountOk(v) { return v is int && v >= 0 && v <= 1000000; }
+
+      // The charges and the total (s = settings/plans).
+      function totalsOk(q, s) {
+        return q.generalQty is int && q.generalQty >= 0 && q.generalQty <= 10
+          && amountOk(q.generalUnitSen)
+          && q.generalSen == q.generalQty * q.generalUnitSen
+          && amountOk(q.labourSen) && amountOk(q.gasSen) && amountOk(q.otherSen)
+          && q.parts.size() <= 8
+          && q.partsSen is int && q.partsSen >= 0
+          && q.partsSen == pa(q.parts, 0) + pa(q.parts, 1) + pa(q.parts, 2) + pa(q.parts, 3)
+                         + pa(q.parts, 4) + pa(q.parts, 5) + pa(q.parts, 6) + pa(q.parts, 7)
+          && q.transportSen == (q.transportApplies == true ? s.transportFeeSen : 0)
+          && q.totalSen == q.generalSen + q.labourSen + q.partsSen + q.gasSen + q.otherSen + q.transportSen
+                           - q.coveredGeneralSen - q.coveredWorkmanshipSen - q.discountSen - q.transportWaivedSen
+          && q.totalSen >= 0;
+      }
+
+      // The plan benefits, worked out from the server's own data
+      // (s = settings/plans, sub = the customer's subscription document).
+      function benefitsOk(q, s, sub) {
+        return q.planId == benefitPlan(sub, s)
+          && q.coveredWorkmanshipSen == (q.reService ? q.labourSen + q.generalSen - q.coveredGeneralSen : 0)
+          && (q.planId == '' ? noPlanOk(q) : planOk(q, s, s.plans[q.planId], sub.data));
+      }
+      function noPlanOk(q) {
+        return q.planName == '' && q.discountPercent == 0 && q.discountSen == 0 && q.reServiceDays == 0
+          && q.freeService == false && q.coveredGeneralSen == 0 && q.yearKey == '' && q.transportWaivedSen == 0;
+      }
+      function planOk(q, s, p, sub) {
+        return q.planName == p.name
+          && q.discountPercent == p.discountPercent
+          && q.reServiceDays == p.reServiceDays
+          // discount: plan % of repair labour + spare parts, rounded down
+          && q.discountSen * 100 <= ((q.reService ? 0 : q.labourSen) + q.partsSen) * q.discountPercent
+          && (q.discountSen + 1) * 100 > ((q.reService ? 0 : q.labourSen) + q.partsSen) * q.discountPercent
+          // the free service is counted in the year that applies right now
+          && q.yearKey == (q.freeService ? yearKeyNow(sub) : '')
+          // free general service: covered unit, one left this year, not a re-service
+          // (q.yearKey is already checked above when it is a free service)
+          && q.freeService == (q.generalSen > 0 && q.reService == false && q.acId != ''
+                               && q.acId in sub.get('coveredUnitIds', [])
+                               && usedIn(sub, q.acId, q.freeService ? q.yearKey : yearKeyNow(sub)) < p.freeServicesPerYear)
+          && q.coveredGeneralSen == (q.freeService
+               ? (q.generalSen < s.generalServiceFeeSen ? q.generalSen : s.generalServiceFeeSen) : 0)
+          // ...and it is counted on the subscription in this same write
+          // (the subscription rules check the count)
+          && (q.freeService == false
+              || getAfter(subPath(q.customerId)).data.get('lastServiceRequestId', '') == reqId)
+          // free transport inside the service area
+          && q.transportWaivedSen == (p.freeTransport == true && q.serviceState in s.serviceAreaStates ? q.transportSen : 0);
+      }
+
+      function newQuoteOk(q, j) {
+        return j.get('technicianId', '') == me()
+          && j.get('status', '') == 'In Progress'
+          && getAfter(jobPath()).data.status == 'Completed'
+          && q.keys().hasOnly(['requestId', 'requestCode', 'customerId', 'customerName', 'technicianId', 'technicianName',
+                               'acId', 'acName', 'serviceState', 'reportId', 'transportApplies',
+                               'generalQty', 'generalUnitSen', 'generalSen', 'labourSen', 'labourNote', 'parts', 'partsSen',
+                               'gasSen', 'gasNote', 'otherSen', 'otherNote', 'transportSen',
+                               'planId', 'planName', 'discountPercent', 'discountSen', 'freeService',
+                               'coveredGeneralSen', 'yearKey', 'reService', 'coveredWorkmanshipSen', 'transportWaivedSen',
+                               'totalSen', 'reServiceDays', 'status', 'paymentId', 'note', 'notes', 'createdAt'])
+          && q.requestId == reqId
+          && q.customerId == j.customerId
+          && q.technicianId == me()
+          && q.acId == j.get('airConditionerId', '')
+          && q.reService == (j.get('reServiceOf', '') != '')
+          && q.serviceState == j.get('locationDetails', {}).get('state', '')
+          && q.paymentId == ''
+          && q.createdAt == request.time
+          && q.status == (q.totalSen > 0 ? 'Pending Payment' : 'No Payment Needed');
+      }
+
+      // Only possible in the same write that moves the job from In
+      // Progress to Completed, which only its assigned, approved
+      // technician can do (serviceRequests rules above).
+      allow create: if signedIn()
+        && newQuoteOk(request.resource.data, get(jobPath()).data)
+        && amountsOk(request.resource.data, plansSettings(), get(subPath(request.resource.data.customerId)));
+
+      // (settings/plans and the subscription are read once and passed on)
+      function amountsOk(q, s, sub) { return totalsOk(q, s) && benefitsOk(q, s, sub); }
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ------------------------- service reports -------------------------
+
+    match /serviceReports/{reportId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.get('customerId', '') == me())
+        || (isApprovedTech() && resource.data.get('technicianId', '') == me());
+
+      function photoPath(kind) {
+        return /databases/$(database)/documents/serviceRequests/$(request.resource.data.requestId)/reportPhotos/$(kind);
+      }
+      // The Before and After Service photos must already be saved, by
+      // this technician, before the report can be sent (p = the photo
+      // document, null when it is missing).
+      function hasPhoto(p) {
+        return p != null && p.data.get('technicianId', '') == me();
+      }
+
+      function reportJobPath() {
+        return /databases/$(database)/documents/serviceRequests/$(request.resource.data.requestId);
+      }
+      // The job must be assigned to me, still In Progress, for the same
+      // customer, and moved to Completed with THIS report in the same
+      // write (so a report can never be added later on its own).
+      function reportJobOk(j) {
+        return j.get('technicianId', '') == me()
+          && j.get('status', '') == 'In Progress'
+          && request.resource.data.customerId == j.get('customerId', '')
+          && getAfter(reportJobPath()).data.get('reportId', '') == reportId;
+      }
+
+      // Only the technician assigned to that request can write its report.
+      allow create: if isApprovedTech()
+        && request.resource.data.technicianId == me()
+        && reportJobOk(get(reportJobPath()).data)
+        && hasPhoto(get(photoPath('before'))) && hasPhoto(get(photoPath('after')))
+        && request.resource.data.beforePhoto is map
+        && request.resource.data.afterPhoto is map;
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ------------------------ ratings / feedback -----------------------
+    // Document id = serviceRequests id, so there can only be ONE rating
+    // per job. The customer may edit it later; only the admin deletes.
+
+    match /feedback/{reqId} {
+      function job() { return get(/databases/$(database)/documents/serviceRequests/$(reqId)).data; }
+      function validRating() {
+        return request.resource.data.rating is int
+          && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+          && request.resource.data.get('comment', '') is string
+          && request.resource.data.get('comment', '').size() <= 500;
+      }
+
+      // "resource == null" lets the app check that a rating does not exist yet.
+      allow read: if isAdmin()
+        || (signedIn() && resource == null)
+        || (signedIn() && resource.data.get('customerId', '') == me())
+        || (signedIn() && resource.data.get('technicianId', '') == me());
+
+      allow create: if signedIn()
+        && request.resource.data.customerId == me()
+        && request.resource.data.requestId == reqId
+        && job().get('customerId', '') == me()
+        && job().get('status', '') == 'Completed'
+        && request.resource.data.technicianId == job().get('technicianId', '')
+        && validRating();
+
+      allow update: if signedIn()
+        && resource.data.customerId == me()
+        && onlyChanges(['rating', 'comment', 'editedAt'])
+        // an edit must be stamped, so everyone can see it was edited
+        && request.resource.data.editedAt == request.time
+        && validRating();
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ------------------------ air conditioners -------------------------
+
+    match /airConditioners/{acId} {
+      function isAcOwner() { return signedIn() && resource.data.get('ownerId', '') == me(); }
+      // A future hardware controller: users/{uid} with role 'device'
+      // and deviceUnitId = this AC's id (set by the admin).
+      function isThisDevice() {
+        return role() == 'device' && get(profilePath()).data.get('deviceUnitId', '') == acId;
+      }
+      function validCommand() {
+        return request.resource.data.desiredPower is bool
+          && request.resource.data.desiredSetTemperature is int
+          && request.resource.data.desiredSetTemperature >= 16
+          && request.resource.data.desiredSetTemperature <= 30
+          && request.resource.data.desiredFanSpeed in ['Auto', 'Low', 'Medium', 'High']
+          && request.resource.data.desiredMode in ['Cool', 'Dry', 'Fan', 'Auto'];
+      }
+      // Values only the AC itself (or the simulator) may report.
+      function reportKeys() {
+        return ['power', 'setTemperature', 'fanSpeed', 'mode', 'temperature',
+                'commandStatus', 'commandAckAt', 'commandError', 'lastSeen'];
+      }
+
+      allow read: if isAdmin() || isAcOwner() || isThisDevice();
+
+      // Customers add their own units. New units always start simulated.
+      allow create: if signedIn()
+        && request.resource.data.ownerId == me()
+        && request.resource.data.simulated == true;
+
+      allow update: if isAcOwner() && (
+        // rename / move
+        onlyChanges(['name', 'location', 'brand'])
+        // send a command (DESIRED state + pending)
+        || (onlyChanges(['desiredPower', 'desiredSetTemperature', 'desiredFanSpeed', 'desiredMode', 'commandId',
+                         'commandStatus', 'commandRequestedAt', 'commandRequestedBy', 'commandAckAt', 'commandError'])
+            && request.resource.data.commandStatus == 'pending'
+            && request.resource.data.commandRequestedBy == me()
+            && validCommand())
+        // give up on a command nobody answered
+        || (onlyChanges(['commandStatus', 'commandError']) && request.resource.data.commandStatus == 'failed')
+        // SIMULATOR: the app may play the AC's part ONLY while simulated == true
+        || (resource.data.get('simulated', true) == true
+            && onlyChanges(reportKeys())
+            && request.resource.data.commandStatus in ['success', 'failed'])
+      );
+
+      // A real device reports its own state.
+      allow update: if isThisDevice() && onlyChanges(reportKeys());
+
+      allow delete: if isAcOwner();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // -------------------------- notifications --------------------------
+
+    match /notifications/{noteId} {
+      function isRecipient() {
+        return signedIn() && (resource.data.recipientId == me()
+          || (resource.data.recipientId == 'admins' && isAdmin()));
+      }
+
+      allow read: if isRecipient() || isAdmin();
+
+      // The app writes a notification together with each change.
+      // (Limitation: any signed-in user could create one. A Cloud
+      // Function would be stricter – see NOTIFICATIONS_AND_FCM.md.)
+      allow create: if signedIn()
+        && request.resource.data.createdBy == me()
+        && request.resource.data.read == false
+        && request.resource.data.recipientId is string
+        && request.resource.data.title is string && request.resource.data.title.size() <= 200
+        && request.resource.data.body is string && request.resource.data.body.size() <= 1000;
+
+      // Recipients can only mark as read, or dismiss (delete).
+      allow update: if isRecipient() && onlyChanges(['read', 'readAt']);
+      allow delete: if isRecipient() || isAdmin();
+      allow create, update: if isAdmin();
+    }
+
+    // ------------------------- app settings ----------------------------
+
+    match /settings/{docId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ------------------------- subscriptions ---------------------------
+
+    // Plans are switched on ONLY by the server (Cloud Function) after
+    // ToyyibPay confirms the payment, or by the admin when they record
+    // a cash / bank-transfer payment.
+    match /subscriptions/{subId} {
+      allow read: if signedIn() && (subId == me() || isAdmin());
+
+      // A technician needs the plan to work out the final quotation
+      // (one document by id; technicians cannot list subscriptions).
+      allow get: if isApprovedTech();
+
+      // The customer can only switch renewal reminders on or off.
+      allow update: if signedIn() && subId == me()
+        && onlyChanges(['autoRenew', 'updatedAt'])
+        && request.resource.data.autoRenew is bool;
+
+      // The technician who completes a job records, in the same write as
+      // the final quotation, the free service used and the unit's last
+      // service date. Nothing else can change.
+      // (The quotation must have been created by this technician in this
+      // same write, which only the job's assigned, approved technician
+      // can do.)
+      allow update: if signedIn()
+        && onlyChanges(['allowance', 'unitService', 'lastServiceRequestId', 'updatedAt'])
+        && serviceRecorded();
+
+      function serviceRecorded() {
+        return recordedFor(request.resource.data,
+          getAfter(/databases/$(database)/documents/quotations/$(request.resource.data.lastServiceRequestId)).data);
+      }
+      function recordedFor(d, q) {
+        return q.technicianId == me()
+          && q.customerId == subId
+          && q.createdAt == request.time
+          && q.planId != '' && q.generalSen > 0 && q.acId != ''
+          && d.unitService.diff(resource.data.get('unitService', {})).affectedKeys().hasOnly([q.acId])
+          && d.unitService[q.acId] == {'lastServiceAt': request.time, 'requestId': d.lastServiceRequestId}
+          && (q.freeService
+              // exactly one more free service, in the year that applies
+              // right now (the quotation rules checked q.yearKey against
+              // this subscription in this same write)
+              ? d.allowance.diff(resource.data.get('allowance', {})).affectedKeys().hasOnly([q.acId])
+                && d.allowance[q.acId] == {'yearKey': q.yearKey, 'used': usedIn(resource.data, q.acId, q.yearKey) + 1}
+              : !changed().hasAny(['allowance']));
+      }
+
+      allow write: if isAdmin();
+    }
+
+    // ------------------------- payments --------------------------------
+    // kind 'subscription' (a plan month) or 'service' (a final quotation).
+    // Written by the payment server (Cloud Function) after ToyyibPay
+    // confirms, or by the admin for money received outside ToyyibPay
+    // (the app saves those with gateway 'Manual' and the admin's name).
+    // Customers and technicians can never write a payment.
+
+    match /payments/{paymentId} {
+      allow read: if signedIn() && (resource.data.customerId == me() || isAdmin());
+
+      // The admin records money they really received (cash, bank
+      // transfer...). It is saved as Paid with the admin's name and
+      // gateway 'Manual', so it is never mixed up with ToyyibPay.
+      allow create: if isAdmin()
+        && request.resource.data.gateway == 'Manual'
+        && request.resource.data.status == 'paid'
+        && request.resource.data.recordedBy == me()
+        && request.resource.data.kind in ['subscription', 'service']
+        && request.resource.data.amountSen is int && request.resource.data.amountSen > 0;
+
+      // Payments are never edited from an app (only the payment server).
+      allow update, delete: if false;
+    }
+
+    // ----------------- older admin-only collections --------------------
+    // (There is no "everything" rule: Google would check it for every
+    // document of every write, which uses up the 1000-step limit when a
+    // technician completes a job. A new collection needs its own rule.)
+
+    match /scheduleJobs/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ------------------------- IoT demo (ESP32) ------------------------
+    // Moved inside "match /databases/{database}/documents": outside it,
+    // this rule never matched anything.
+    match /acUnits/{id} {
+      allow read, write: if request.auth != null;
+    }
+
+    // --------------------- live technician tracking --------------------
+    // serviceRequests/{id}/tracking/live: the technician's position while
+    // on the way (lib/tracking in the phone app). Deleted when the job ends.
+    function trackingJob(requestId) {
+      return get(/databases/$(database)/documents/serviceRequests/$(requestId)).data;
+    }
+
+    match /serviceRequests/{requestId}/tracking/{docId} {
+      // Only this job's customer and its technician can see it.
+      allow read: if signedIn() && docId == 'live'
+        && (me() == trackingJob(requestId).get('customerId', '')
+            || me() == trackingJob(requestId).get('technicianId', ''));
+
+      // Only the assigned, approved technician writes, for this job only,
+      // and never after the job is Completed or Cancelled.
+      allow create, update: if isApprovedTech() && docId == 'live'
+        && trackingWriteOk(trackingJob(requestId));
+      function trackingWriteOk(j) {
+        return j.get('technicianId', '') == me()
+          && request.resource.data.technicianId == me()
+          && request.resource.data.customerId == j.get('customerId', '')
+          && !(j.get('status', '') in ['Completed', 'Cancelled']);
+      }
+
+      // Cleanup when the job ends: the technician, the customer or the admin.
+      allow delete: if isAdmin()
+        || (signedIn() && (me() == trackingJob(requestId).get('technicianId', '')
+                           || me() == trackingJob(requestId).get('customerId', '')));
+    }
+
+    // Each technician's location sharing agreement (PDPA record).
+    match /trackingConsents/{uid} {
+      allow read: if signedIn() && (me() == uid || isAdmin());
+      allow create, update: if signedIn() && me() == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.acceptedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "ac-smartserve-rules-test",
+  "private": true,
+  
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project ac-smart-serve-test \"node test.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^11.10.0",
+    "firebase-tools": "^15.0.0"
+  }
+}
