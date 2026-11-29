@@ -1,0 +1,16 @@
+{
+  "name": "ac-smartserve-e2e-test",
+  "private": true,
+  "scripts": {
+    "test": "node prepare.mjs && firebase emulators:exec --only firestore --project ac-smart-serve-test \"node e2e.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^11.10.0",
+    "firebase-tools": "^15.0.0"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.10.0",
+    "firebase-functions": "^7.4.0"
+  }
+}

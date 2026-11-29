@@ -1,0 +1,19 @@
+# Flutter / Dart / New
+**/build/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/.packages
+**/pubspec.lock
+
+# Web / Node / PHP (jika salah satu folder guna web)
+**/node_modules/
+**/vendor/
+**/.env
+**/*.log
+
+# IDE & OS
+**/.vscode/
+**/.idea/
+**/.DS_Store
+Thumbs.db

@@ -1,0 +1,37 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "ac-smart-serve",
+          "appId": "1:712497691512:android:73aef82d58138a0272268d",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "ac-smart-serve",
+          "configurations": {
+            "android": "1:712497691512:android:73aef82d58138a0272268d",
+            "ios": "1:712497691512:ios:e61add8df18f781272268d",
+            "windows": "1:712497691512:web:3b7d1c3d1105f30772268d"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "*.local"
+      ]
+    }
+  ]
+}
