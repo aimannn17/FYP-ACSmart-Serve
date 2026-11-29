@@ -140,6 +140,8 @@ class TechnicianSettingsPage extends StatelessWidget {
                         onChanged: (on) => ThemeController.instance.setDark(on),
                       ),
                     ),
+                    const Divider(height: 20),
+                    const LanguageSetting(),
                   ],
                 ),
               ),

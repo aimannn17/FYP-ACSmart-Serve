@@ -16,7 +16,7 @@ import 'package:ac_smartserve/features/technician/technician_widgets.dart';
 // Only shown to APPROVED technicians (see AuthGate).
 // Uses the shared RoleShell: sidebar on wide screens, drawer on
 // phones. Top bar: Available / Off Duty button, notification bell and
-// the ⋮ menu (with light / dark mode). English only for technicians.
+// the ⋮ menu (with light / dark mode). English or Bahasa Melayu (Settings).
 //
 // Pages (kept short on purpose):
 //   Dashboard, My Jobs (list -> Job Details with Accept / Reject and
@@ -31,10 +31,6 @@ class TechnicianHomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final uid = currentUid;
-    // Technicians use English only (no language setting for them).
-    if (LanguageController.instance.isMalay) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => LanguageController.instance.set(AppLanguage.english));
-    }
     return LiveBuilder<Map<String, dynamic>>(
       stream: () => AccountService.watchUser(uid),
       // Loading / error happen before the shell exists, so give them a background.
@@ -43,7 +39,7 @@ class TechnicianHomeScreen extends StatelessWidget {
       builder: (context, user) {
         final name = asText(user['name'], tr('Technician'));
         return RoleShell(
-          appTitle: 'AC Smart',
+          appTitle: 'AC SmartServe',
           roleLabel: tr('Technician'),
           userName: name,
           recipientId: uid,

@@ -17,10 +17,7 @@ import 'package:flutter/foundation.dart'
 class DefaultFirebaseOptions {
   static FirebaseOptions get currentPlatform {
     if (kIsWeb) {
-      throw UnsupportedError(
-        'DefaultFirebaseOptions have not been configured for web - '
-        'you can reconfigure this by running the FlutterFire CLI again.',
-      );
+      return web;
     }
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
@@ -33,10 +30,7 @@ class DefaultFirebaseOptions {
           'you can reconfigure this by running the FlutterFire CLI again.',
         );
       case TargetPlatform.windows:
-        throw UnsupportedError(
-          'DefaultFirebaseOptions have not been configured for windows - '
-          'you can reconfigure this by running the FlutterFire CLI again.',
-        );
+        return windows;
       case TargetPlatform.linux:
         throw UnsupportedError(
           'DefaultFirebaseOptions have not been configured for linux - '
@@ -63,5 +57,24 @@ class DefaultFirebaseOptions {
     projectId: 'ac-smart-serve',
     storageBucket: 'ac-smart-serve.firebasestorage.app',
     iosBundleId: 'com.example.acSmartserve',
+  );
+  static const FirebaseOptions web = FirebaseOptions(
+    apiKey: 'AIzaSyC-5oU1vzcbeu84oNAqbDlh5TPPCnJxUuw',
+    appId: '1:712497691512:web:3b7d1c3d1105f30772268d',
+    messagingSenderId: '712497691512',
+    projectId: 'ac-smart-serve',
+    authDomain: 'ac-smart-serve.firebaseapp.com',
+    storageBucket: 'ac-smart-serve.firebasestorage.app',
+    measurementId: 'G-6V7360X561',
+  );
+
+  static const FirebaseOptions windows = FirebaseOptions(
+    apiKey: 'AIzaSyC-5oU1vzcbeu84oNAqbDlh5TPPCnJxUuw',
+    appId: '1:712497691512:web:3b7d1c3d1105f30772268d',
+    messagingSenderId: '712497691512',
+    projectId: 'ac-smart-serve',
+    authDomain: 'ac-smart-serve.firebaseapp.com',
+    storageBucket: 'ac-smart-serve.firebasestorage.app',
+    measurementId: 'G-6V7360X561',
   );
 }

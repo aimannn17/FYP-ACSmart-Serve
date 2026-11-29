@@ -27,7 +27,7 @@ class CustomerShell extends StatelessWidget {
       builder: (context, snap) {
         final name = asText(snap.data?['name'], tr('Customer'));
         return RoleShell(
-          appTitle: 'AC Smart',
+          appTitle: "AC SmartServe",
           roleLabel: tr('Customer'),
           userName: name,
           recipientId: uid,
